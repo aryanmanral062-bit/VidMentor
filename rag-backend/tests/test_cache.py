@@ -376,3 +376,109 @@ def test_atomic_save_torn_read_prevention_under_concurrency(tmp_path, monkeypatc
     writer_thread.join()
 
     assert len(errors) == 0, f"Concurrency errors detected: {errors}"
+
+
+
+def test_load_corrupt_faiss_index_returns_none_and_purges_pair(tmp_path, monkeypatch):
+    """Verify that a corrupt FAISS index (raising RuntimeError) is treated as a miss and purged."""
+    monkeypatch.setattr(cache, "CACHE_DIR", str(tmp_path))
+
+    video_id = "crptfaiss11"
+    key = cache.get_cache_key(video_id)
+    idx_path = tmp_path / f"{key}.index"
+    chunks_path = tmp_path / f"{key}_chunks.json"
+
+    chunks_path.write_text('[{"text": "Hello", "start": 0}]', encoding="utf-8")
+    idx_path.write_bytes(b"corrupted faiss binary header")
+
+    now = time.time()
+    os.utime(str(chunks_path), (now, now))
+    os.utime(str(idx_path), (now, now))
+
+    assert cache.load_from_disk(video_id) is None
+    assert not idx_path.exists()
+    assert not chunks_path.exists()
+
+
+def test_cold_cache_miss_returns_immediately_without_sleeping(tmp_path, monkeypatch):
+    """Cold-cache misses (neither file exists) must return None immediately without sleeping."""
+    monkeypatch.setattr(cache, "CACHE_DIR", str(tmp_path))
+
+    def fail_if_slept(_):
+        raise AssertionError("time.sleep must not be called on cold cache miss")
+
+    monkeypatch.setattr(time, "sleep", fail_if_slept)
+
+    start = time.perf_counter()
+    for _ in range(100):
+        assert cache.load_from_disk("coldmiss111") is None
+    elapsed = time.perf_counter() - start
+    assert elapsed < 0.2
+
+
+def test_single_missing_file_retries_bounded(tmp_path, monkeypatch):
+    """When exactly one cache file exists, load retries bounded times in case a write is in flight."""
+    monkeypatch.setattr(cache, "CACHE_DIR", str(tmp_path))
+    video_id = "onehalf1111"
+    key = cache.get_cache_key(video_id)
+    (tmp_path / f"{key}_chunks.json").write_text('[{"text": "x", "start": 0}]', encoding="utf-8")
+
+    sleeps = []
+    monkeypatch.setattr(time, "sleep", lambda d: sleeps.append(d))
+
+    store = cache.DiskStore()
+    assert store.load(key, retries=3, retry_delay=0.001) is None
+    assert len(sleeps) == 2
+
+
+def test_atomic_replace_windows_retry_succeeds_and_is_bounded(tmp_path, monkeypatch):
+    """Verify _atomic_replace retries on Windows PermissionError and respects bounded max attempts."""
+    src = tmp_path / "src.tmp"
+    dst = tmp_path / "dst.index"
+    src.write_text("data")
+
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+
+    attempts = {"count": 0}
+    real_replace = os.replace
+
+    def flaky_replace(s, d):
+        attempts["count"] += 1
+        if attempts["count"] < 4:
+            raise PermissionError(13, "Sharing violation")
+        return real_replace(s, d)
+
+    monkeypatch.setattr(os, "replace", flaky_replace)
+    cache._atomic_replace(str(src), str(dst), retries=5, delay=0.001)
+    assert attempts["count"] == 4
+    assert dst.read_text() == "data"
+
+    # Now verify it stops and raises after bounded retries
+    attempts["count"] = 0
+
+    def always_locked(s, d):
+        attempts["count"] += 1
+        raise PermissionError(13, "Sharing violation")
+
+    monkeypatch.setattr(os, "replace", always_locked)
+    import pytest
+    with pytest.raises(PermissionError):
+        cache._atomic_replace(str(src), str(dst), retries=4, delay=0.001)
+    assert attempts["count"] == 4
+
+
+def test_redis_backend_skips_disk_dir_and_cleanup(tmp_path, monkeypatch):
+    """When CACHE_BACKEND is redis, DiskStore startup dir creation and tmp cleanup must not run."""
+    import importlib
+    import config
+
+    redis_cache_dir = tmp_path / "should_not_exist"
+    monkeypatch.setattr(config, "CACHE_BACKEND", "redis")
+    monkeypatch.setattr(config, "CACHE_DIR", str(redis_cache_dir))
+
+    try:
+        importlib.reload(cache)
+        assert not redis_cache_dir.exists()
+    finally:
+        monkeypatch.undo()
+        importlib.reload(cache)
