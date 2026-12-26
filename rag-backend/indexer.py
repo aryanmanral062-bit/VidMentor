@@ -2,8 +2,8 @@ import threading
 import faiss
 from embeddings import embedder
 from chunking import chunk_transcript
-from transcript import get_transcript
-from cache import video_cache, save_to_disk, load_from_disk, get_cache_key
+from transcript import get_transcript, PermanentTranscriptError
+import cache
 
 
 class _InFlightBuild:
@@ -34,18 +34,27 @@ def build_index_for_video(video_id):
 
 
 def get_or_build_index(video_id):
-    cache_key = get_cache_key(video_id)
+    cache_key = cache.get_cache_key(video_id)
 
     # Fast path: in-memory cache hit
-    cached = video_cache.get(cache_key)
+    cached = cache.video_cache.get(cache_key)
     if cached is not None:
         return cached, None
 
+    # Fast path: bounded negative cache hit for permanent transcript failures
+    neg_error = cache.negative_cache.get(cache_key)
+    if neg_error is not None:
+        return None, neg_error
+
     # Coordinate concurrent misses per cache_key without holding _registry_lock during I/O or encoding.
     with _registry_lock:
-        cached = video_cache.get(cache_key)
+        cached = cache.video_cache.get(cache_key)
         if cached is not None:
             return cached, None
+
+        neg_error = cache.negative_cache.get(cache_key)
+        if neg_error is not None:
+            return None, neg_error
 
         call = _inflight.get(cache_key)
         if call is None:
@@ -62,21 +71,25 @@ def get_or_build_index(video_id):
         return call.result, call.error
 
     try:
-        disk_result = load_from_disk(video_id)
+        disk_result = cache.load_from_disk(video_id)
         if disk_result:
-            video_cache[cache_key] = disk_result
+            cache.negative_cache.clear_key(cache_key)
+            cache.video_cache[cache_key] = disk_result
             call.result = disk_result
             return disk_result, None
 
         result, error = build_index_for_video(video_id)
         if result is None:
+            if isinstance(error, PermanentTranscriptError):
+                cache.negative_cache.set(cache_key, error)
             call.result = None
             call.error = error
             return None, error
 
         chunks, index = result
-        save_to_disk(video_id, chunks, index)
-        video_cache[cache_key] = (chunks, index)
+        cache.save_to_disk(video_id, chunks, index)
+        cache.negative_cache.clear_key(cache_key)
+        cache.video_cache[cache_key] = (chunks, index)
         call.result = (chunks, index)
         return (chunks, index), None
     except BaseException as exc:

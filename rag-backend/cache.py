@@ -1,8 +1,10 @@
 import os
 import json
 import logging
+import threading
 import time
 import uuid
+from collections import OrderedDict
 import faiss
 import re
 import numpy as np
@@ -30,6 +32,72 @@ MAX_REPLACE_DELAY_SEC = 0.05
 
 # In-memory cache: cache_key -> (chunks, index)
 video_cache = {}
+
+# Bounded in-memory negative cache defaults
+NEGATIVE_CACHE_TTL_SEC = 300.0
+NEGATIVE_CACHE_MAX_SIZE = 256
+
+
+class NegativeCache:
+    """Thread-safe, TTL- and capacity-bounded LRU negative cache for permanent failures."""
+
+    def __init__(
+        self,
+        max_size: int = NEGATIVE_CACHE_MAX_SIZE,
+        ttl_sec: float = NEGATIVE_CACHE_TTL_SEC,
+    ):
+        self._max_size = max(1, int(max_size))
+        self._ttl_sec = max(0.0, float(ttl_sec))
+        self._entries: OrderedDict[str, tuple[str, float]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def _purge_expired_locked(self, now: float) -> None:
+        expired = [k for k, (_, expires_at) in self._entries.items() if now >= expires_at]
+        for k in expired:
+            del self._entries[k]
+
+    def get(self, key: str) -> str | None:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            error, expires_at = entry
+            if now >= expires_at:
+                del self._entries[key]
+                return None
+            self._entries.move_to_end(key)
+            return error
+
+    def set(self, key: str, error: str, ttl_sec: float | None = None) -> None:
+        ttl = self._ttl_sec if ttl_sec is None else max(0.0, float(ttl_sec))
+        if ttl <= 0:
+            return
+        now = time.monotonic()
+        expires_at = now + ttl
+        with self._lock:
+            self._purge_expired_locked(now)
+            if key in self._entries:
+                self._entries.move_to_end(key)
+            self._entries[key] = (str(error), expires_at)
+            while len(self._entries) > self._max_size:
+                self._entries.popitem(last=False)
+
+    def clear_key(self, key: str) -> None:
+        with self._lock:
+            self._entries.pop(key, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            self._purge_expired_locked(time.monotonic())
+            return len(self._entries)
+
+
+negative_cache = NegativeCache()
 
 # YouTube ID pattern: 11 characters from A-Z, a-z, 0-9, _, -
 VIDEO_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{11}")
